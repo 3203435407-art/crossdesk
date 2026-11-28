@@ -77,8 +77,7 @@
 #include "platform/windows/service/interactive_desktop.h"
 #include "platform/windows/service/unattended_config.h"
 #elif defined(__APPLE__)
-#include <sys/sysctl.h>
-
+#include "platform/macos/gui/metal_video_renderer.h"
 #include "platform/macos/gui/tray/mac_tray.h"
 #include "platform/macos/gui/video_frame_scheduler.h"
 #include "platform/window_drag.h"
@@ -1506,32 +1505,22 @@ void GuiApplication::InitializeUi() {
   // Slint's renderer must be selected before the first component creates the
   // process-wide backend. The macOS package contains Skia (Metal) and the
   // software fallback, but no OpenGL window renderer.
+  // Install the macOS < 13 -[MTLTexture gpuResourceID] shim before Slint
+  // creates its Metal surface so winit-skia (Metal) and MacMetalVideoRenderer
+  // run with full hardware acceleration on macOS 11-12.
+  const bool metal_compat_ready = EnsureMacOsMetalTextureCompat();
   const char* requested_slint_backend = std::getenv("SLINT_BACKEND");
   if (requested_slint_backend == nullptr ||
       requested_slint_backend[0] == '\0') {
-    // Slint's Skia Metal backend calls -[MTLTexture gpuResourceID], which
-    // requires macOS 13 (Ventura) or newer (Slint issue #8493). Fall back to
-    // Skia's software renderer on macOS 11-12.
-    int macos_major = 0;
-    char os_version[64] = {};
-    size_t os_version_size = sizeof(os_version);
-    if (sysctlbyname("kern.osproductversion", os_version, &os_version_size,
-                     nullptr, 0) == 0 &&
-        os_version_size > 0) {
-      os_version[sizeof(os_version) - 1] = '\0';
-      macos_major = std::atoi(os_version);
-    }
-    const bool use_software_backend = (macos_major > 0 && macos_major < 13);
     const char* default_backend =
-        use_software_backend ? "winit-skia-software" : "winit-skia";
+        metal_compat_ready ? "winit-skia" : "winit-skia-software";
     if (setenv("SLINT_BACKEND", default_backend, 1) == 0) {
-      if (use_software_backend) {
-        LOG_INFO(
-            "macOS {} detected (< 13); using Slint {} renderer to avoid "
-            "unsupported Metal gpuResourceID selector",
-            macos_major, default_backend);
-      } else {
+      if (metal_compat_ready) {
         LOG_INFO("Using Slint winit-skia renderer with the macOS Metal backend");
+      } else {
+        LOG_WARN(
+            "Metal compatibility unavailable; falling back to Slint {} renderer",
+            default_backend);
       }
     } else {
       LOG_WARN("Unable to select the Slint backend through SLINT_BACKEND");
