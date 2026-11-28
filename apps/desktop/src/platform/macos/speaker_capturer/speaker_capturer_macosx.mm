@@ -55,7 +55,7 @@ class CaptureReply {
 };
 
 struct ContentReply {
-  SCShareableContent* content = nil;
+  id content = nil;
   NSError* error = nil;
 };
 struct StreamReply {
@@ -68,6 +68,7 @@ struct AudioCallbackState {
 };
 }  // namespace
 
+API_AVAILABLE(macos(13.0))
 @interface SpeakerCaptureDelegate : NSObject <SCStreamDelegate, SCStreamOutput> {
   std::shared_ptr<AudioCallbackState> state_;
 }
@@ -181,8 +182,8 @@ namespace crossdesk {
 class SpeakerCapturerMacosx::Impl {
  public:
   speaker_data_cb callback;
-  SCStream* stream = nil;
-  SpeakerCaptureDelegate* delegate = nil;
+  id stream = nil;
+  id delegate = nil;
   dispatch_queue_t queue = nil;
   std::shared_ptr<AudioCallbackState> state;
 };
@@ -206,80 +207,88 @@ int SpeakerCapturerMacosx::Start() {
     if (IsRunning()) return 0;
     if (Stop() != 0) return -1;
 
-    // A cached SCDisplay becomes invalid after hotplug, sleep or a display
-    // reconfiguration. Obtain a fresh snapshot on every start/reconnection.
-    auto content_reply = std::make_shared<CaptureReply<ContentReply>>();
-    [SCShareableContent
-        getShareableContentWithCompletionHandler:^(SCShareableContent* content, NSError* error) {
-          content_reply->Complete({content, error});
-        }];
-    ContentReply content;
-    if (!content_reply->Wait(content)) {
-      LOG_ERROR("Timed out refreshing system audio capture displays");
-      return -1;
-    }
-    if (content.error || !content.content) {
-      LOG_ERROR("Failed to refresh system audio capture displays: {}",
-                NSErrorToString(content.error));
-      return -1;
-    }
-    SCDisplay* display = nil;
-    const auto main_id = CGMainDisplayID();
-    for (SCDisplay* candidate in content.content.displays) {
-      if (candidate.displayID == main_id) {
-        display = candidate;
-        break;
+    if (@available(macOS 13.0, *)) {
+      // A cached SCDisplay becomes invalid after hotplug, sleep or a display
+      // reconfiguration. Obtain a fresh snapshot on every start/reconnection.
+      auto content_reply = std::make_shared<CaptureReply<ContentReply>>();
+      [SCShareableContent
+          getShareableContentWithCompletionHandler:^(SCShareableContent* content, NSError* error) {
+            content_reply->Complete({content, error});
+          }];
+      ContentReply content;
+      if (!content_reply->Wait(content)) {
+        LOG_ERROR("Timed out refreshing system audio capture displays");
+        return -1;
       }
-    }
-    if (!display) display = content.content.displays.firstObject;
-    if (!display) {
-      LOG_ERROR("No display available for system audio capture");
-      return -1;
-    }
-    LOG_INFO("Starting system audio capture with current display {}", display.displayID);
-
-    SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
-    config.capturesAudio = YES;
-    config.sampleRate = 48000;
-    config.channelCount = 1;
-    SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:display
-                                                      excludingWindows:@[]];
-    impl_->state = std::make_shared<AudioCallbackState>();
-    impl_->state->callback = impl_->callback;
-    impl_->delegate = [[SpeakerCaptureDelegate alloc] initWithState:impl_->state];
-    impl_->stream = [[SCStream alloc] initWithFilter:filter
-                                       configuration:config
-                                            delegate:impl_->delegate];
-    NSError* output_error = nil;
-    if (!impl_->stream || ![impl_->stream addStreamOutput:impl_->delegate
-                                                     type:SCStreamOutputTypeAudio
-                                       sampleHandlerQueue:impl_->queue
-                                                    error:&output_error]) {
-      LOG_ERROR("Failed to attach system audio output: {}", NSErrorToString(output_error));
-      Stop();
-      return -1;
-    }
-
-    auto start_reply = std::make_shared<CaptureReply<StreamReply>>();
-    SCStream* stream = impl_->stream;
-    impl_->state->running = true;
-    [stream startCaptureWithCompletionHandler:^(NSError* error) {
-      if (!start_reply->Complete({error}) && !error) {
-        [stream stopCaptureWithCompletionHandler:nil];
+      if (content.error || !content.content) {
+        LOG_ERROR("Failed to refresh system audio capture displays: {}",
+                  NSErrorToString(content.error));
+        return -1;
       }
-    }];
-    StreamReply started;
-    if (!start_reply->Wait(started)) {
-      LOG_ERROR("Timed out starting system audio capture");
-      Stop();
-      return -1;
+      SCShareableContent* shareable = (SCShareableContent*)content.content;
+      SCDisplay* display = nil;
+      const auto main_id = CGMainDisplayID();
+      for (SCDisplay* candidate in shareable.displays) {
+        if (candidate.displayID == main_id) {
+          display = candidate;
+          break;
+        }
+      }
+      if (!display) display = shareable.displays.firstObject;
+      if (!display) {
+        LOG_ERROR("No display available for system audio capture");
+        return -1;
+      }
+      LOG_INFO("Starting system audio capture with current display {}", display.displayID);
+
+      SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
+      config.capturesAudio = YES;
+      config.sampleRate = 48000;
+      config.channelCount = 1;
+      SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:display
+                                                        excludingWindows:@[]];
+      impl_->state = std::make_shared<AudioCallbackState>();
+      impl_->state->callback = impl_->callback;
+      SpeakerCaptureDelegate* delegate = [[SpeakerCaptureDelegate alloc] initWithState:impl_->state];
+      SCStream* stream = [[SCStream alloc] initWithFilter:filter
+                                            configuration:config
+                                                 delegate:delegate];
+      impl_->delegate = delegate;
+      impl_->stream = stream;
+      NSError* output_error = nil;
+      if (!stream || ![stream addStreamOutput:delegate
+                                         type:SCStreamOutputTypeAudio
+                           sampleHandlerQueue:impl_->queue
+                                        error:&output_error]) {
+        LOG_ERROR("Failed to attach system audio output: {}", NSErrorToString(output_error));
+        Stop();
+        return -1;
+      }
+
+      auto start_reply = std::make_shared<CaptureReply<StreamReply>>();
+      impl_->state->running = true;
+      [stream startCaptureWithCompletionHandler:^(NSError* error) {
+        if (!start_reply->Complete({error}) && !error) {
+          [stream stopCaptureWithCompletionHandler:nil];
+        }
+      }];
+      StreamReply started;
+      if (!start_reply->Wait(started)) {
+        LOG_ERROR("Timed out starting system audio capture");
+        Stop();
+        return -1;
+      }
+      if (started.error || !impl_->state->running) {
+        LOG_ERROR("Failed to start system audio capture: {}", NSErrorToString(started.error));
+        Stop();
+        return -1;
+      }
+      return 0;
     }
-    if (started.error || !impl_->state->running) {
-      LOG_ERROR("Failed to start system audio capture: {}", NSErrorToString(started.error));
-      Stop();
-      return -1;
-    }
-    return 0;
+
+    LOG_WARN("System audio capture via ScreenCaptureKit requires macOS 13.0 or newer; "
+             "remote audio capture is disabled on this macOS version");
+    return -1;
   }
 }
 
@@ -290,22 +299,25 @@ int SpeakerCapturerMacosx::Stop() {
       state->running = false;
       state->callback = nullptr;
     }
-    SCStream* stream = impl_->stream;
+    id raw_stream = impl_->stream;
     impl_->stream = nil;
     impl_->delegate = nil;
-    if (!stream) return 0;
-    auto stop_reply = std::make_shared<CaptureReply<StreamReply>>();
-    [stream stopCaptureWithCompletionHandler:^(NSError* error) {
-      stop_reply->Complete({error});
-    }];
-    StreamReply stopped;
-    if (!stop_reply->Wait(stopped)) {
-      LOG_ERROR("Timed out stopping system audio capture; callbacks revoked");
-      return -1;
+    if (!raw_stream) return 0;
+    if (@available(macOS 13.0, *)) {
+      SCStream* stream = (SCStream*)raw_stream;
+      auto stop_reply = std::make_shared<CaptureReply<StreamReply>>();
+      [stream stopCaptureWithCompletionHandler:^(NSError* error) {
+        stop_reply->Complete({error});
+      }];
+      StreamReply stopped;
+      if (!stop_reply->Wait(stopped)) {
+        LOG_ERROR("Timed out stopping system audio capture; callbacks revoked");
+        return -1;
+      }
+      // A start failure or daemon restart can leave an already stopped stream.
+      // Its references have been discarded, so future starts can recover.
+      if (stopped.error) LOG_WARN("System audio stop reply: {}", NSErrorToString(stopped.error));
     }
-    // A start failure or daemon restart can leave an already stopped stream.
-    // Its references have been discarded, so future starts can recover.
-    if (stopped.error) LOG_WARN("System audio stop reply: {}", NSErrorToString(stopped.error));
     return 0;
   }
 }
