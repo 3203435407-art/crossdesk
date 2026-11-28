@@ -1,0 +1,132 @@
+name: Build macOS 11+ (Intel x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      desktop_version:
+        description: "Version string (e.g. 1.7.7). Leave blank to use source version."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  XMAKE_MIN_VERSION: "3.1.1"
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+jobs:
+  build-macos-x64:
+    name: Build macOS 11+ (Intel x64)
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Initialize submodules
+        run: git submodule update --init --recursive
+
+      - name: Apply macOS 11 compatibility patch to minirtc submodule
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # 1) Allow libyuv to follow target_minver instead of hardcoded 14.0
+          libyuv = Path("deps/submodules/minirtc/thirdparty/libyuv/xmake.lua")
+          text = libyuv.read_text(encoding="utf-8")
+          old_libyuv = 'table.insert(configs, "-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0")'
+          new_libyuv = (
+              'local config = import("core.project.config")\n'
+              '            local minver = config.get("target_minver") or os.getenv("MACOSX_DEPLOYMENT_TARGET") or "11.0"\n'
+              '            table.insert(configs, "-DCMAKE_OSX_DEPLOYMENT_TARGET=" .. minver)'
+          )
+          if old_libyuv in text:
+              libyuv.write_text(text.replace(old_libyuv, new_libyuv, 1), encoding="utf-8")
+              print("Patched libyuv/xmake.lua")
+
+          # 2) Guard macOS 12.0+ CVBufferCopyAttachment with CVBufferGetAttachment fallback
+          cv_file = Path("deps/submodules/minirtc/src/frame/cv_pixel_buffer_frame.mm")
+          cv_text = cv_file.read_text(encoding="utf-8")
+          old_cv = '  CFTypeRef matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nullptr);'
+          new_cv = (
+              '  CFTypeRef matrix = nullptr;\n'
+              '  if (@available(macOS 12.0, iOS 15.0, *)) {\n'
+              '    matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nullptr);\n'
+              '  } else {\n'
+              '#pragma clang diagnostic push\n'
+              '#pragma clang diagnostic ignored "-Wdeprecated-declarations"\n'
+              '    CFTypeRef borrowed = CVBufferGetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nullptr);\n'
+              '#pragma clang diagnostic pop\n'
+              '    if (borrowed) matrix = CFRetain(borrowed);\n'
+              '  }'
+          )
+          if old_cv in cv_text:
+              cv_file.write_text(cv_text.replace(old_cv, new_cv, 1), encoding="utf-8")
+              print("Patched cv_pixel_buffer_frame.mm")
+          PY
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          VER="${{ inputs.desktop_version }}"
+          if [[ -z "${VER}" ]]; then
+            VER="$(python3 scripts/version.py show desktop --field version)"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Building CrossDesk ${VER} for macOS ${MACOSX_DEPLOYMENT_TARGET}+ (x86_64)"
+
+      - name: Cache xmake dependencies
+        uses: actions/cache@v5
+        with:
+          path: ~/.xmake/packages
+          key: "macos15-intel-xmake-deps-min11-${{ github.run_id }}"
+          restore-keys: |
+            macos15-intel-xmake-deps-min11-
+
+      - name: Ensure minimum Xmake version
+        uses: ./.github/actions/ensure-xmake
+        with:
+          minimum-version: ${{ env.XMAKE_MIN_VERSION }}
+
+      - name: Update xmake repositories
+        run: xmake repo -u
+
+      - name: Build CrossDesk (Intel x64, macOS 11.0+)
+        run: |
+          xmake f -c -a x86_64 -m release \
+            --target_minver=${MACOSX_DEPLOYMENT_TARGET} \
+            --CROSSDESK_VERSION=${{ steps.version.outputs.version }} \
+            --USE_CUDA=false -vyD
+          xmake b -vy crossdesk
+
+      - name: Verify macOS 11.0 binary compatibility
+        shell: bash
+        run: |
+          BIN="./build/macosx/x86_64/release/crossdesk"
+          otool -l "${BIN}" | grep -A 4 LC_BUILD_VERSION
+          otool -l "${BIN}" | awk '
+            $1 == "cmd" { cmd = $2; next }
+            $1 == "name" && $2 ~ /ScreenCaptureKit/ {
+              print cmd " -> " $2
+              if (cmd == "LC_LOAD_DYLIB") {
+                print "::error::ScreenCaptureKit is strongly linked (LC_LOAD_DYLIB); expected LC_LOAD_WEAK_DYLIB"
+                exit 1
+              }
+            }'
+
+      - name: Package CrossDesk Intel x64 installer
+        shell: bash
+        run: |
+          chmod +x ./apps/desktop/scripts/macos/*.sh
+          ./apps/desktop/scripts/macos/pkg_x64.sh "${{ steps.version.outputs.version }}"
+
+      - name: Upload macOS 11+ Intel x64 PKG artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-macos11-x64-${{ steps.version.outputs.version }}
+          path: crossdesk-macos-x64-${{ steps.version.outputs.version }}.pkg
+          if-no-files-found: error
+          retention-days: 30
