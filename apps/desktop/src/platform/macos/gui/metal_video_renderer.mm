@@ -2,10 +2,12 @@
 
 #import <AppKit/AppKit.h>
 #import <CoreVideo/CVMetalTextureCache.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CABase.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
+#import <objc/runtime.h>
 
 #include <strings.h>
 
@@ -259,6 +261,67 @@ namespace crossdesk {
 namespace {
 
 constexpr size_t kFrameSlotCount = 3;
+
+uint64_t CrossDeskCompatGpuResourceID(id self, SEL _cmd) {
+  (void)_cmd;
+  if ([self respondsToSelector:@selector(iosurface)]) {
+    IOSurfaceRef surface = ((id<MTLTexture>)self).iosurface;
+    if (surface != nullptr) {
+      const uint64_t surface_id =
+          static_cast<uint64_t>(IOSurfaceGetID(surface));
+      if (surface_id != 0) {
+        return surface_id;
+      }
+    }
+  }
+  return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self));
+}
+
+bool ClassConformsToProtocolRecursive(Class cls, Protocol* proto) {
+  for (Class current = cls; current != Nil;
+       current = class_getSuperclass(current)) {
+    if (class_conformsToProtocol(current, proto)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool PatchMetalTextureHierarchy(Class cls, SEL sel, bool fallback_to_self,
+                                int* patched_count, bool* already_supported) {
+  if (cls == Nil) {
+    return false;
+  }
+  Protocol* texture_proto = @protocol(MTLTexture);
+  Class target = Nil;
+  for (Class current = cls; current != Nil;
+       current = class_getSuperclass(current)) {
+    if (class_conformsToProtocol(current, texture_proto)) {
+      target = current;
+    }
+  }
+  if (target == Nil) {
+    if (!fallback_to_self) {
+      return false;
+    }
+    target = cls;
+  }
+  if (class_getInstanceMethod(target, sel) != nullptr) {
+    if (already_supported) {
+      *already_supported = true;
+    }
+    return true;
+  }
+  if (class_addMethod(target, sel,
+                      reinterpret_cast<IMP>(CrossDeskCompatGpuResourceID),
+                      "{MTLResourceID=Q}@:")) {
+    if (patched_count) {
+      ++(*patched_count);
+    }
+    return true;
+  }
+  return false;
+}
 
 class NativeVideoFrameRef {
  public:
@@ -800,6 +863,84 @@ struct MacMetalVideoRenderer::Impl {
     return CGSizeMake(limit.width * scale, limit.height * scale);
   }
 };
+
+bool EnsureMacOsMetalTextureCompat() {
+  if (@available(macOS 13.0, *)) {
+    return true;
+  }
+  @autoreleasepool {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (device == nil) {
+      LOG_WARN("macOS < 13 Metal compatibility check: no Metal device");
+      return false;
+    }
+
+    // Force the GPU driver's concrete MTLTexture subclasses (including
+    // IOSurface-backed drawable textures such as BronzeMtlTexture) to load.
+    MTLTextureDescriptor* desc = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                     width:1
+                                    height:1
+                                 mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> regular_tex = [device newTextureWithDescriptor:desc];
+
+    id<MTLTexture> surface_tex = nil;
+    NSDictionary* surface_props = @{
+      (__bridge id)kIOSurfaceWidth : @1,
+      (__bridge id)kIOSurfaceHeight : @1,
+      (__bridge id)kIOSurfaceBytesPerElement : @4,
+      (__bridge id)kIOSurfacePixelFormat : @(kCVPixelFormatType_32BGRA),
+    };
+    IOSurfaceRef surface =
+        IOSurfaceCreate((__bridge CFDictionaryRef)surface_props);
+    if (surface != nullptr) {
+      surface_tex = [device newTextureWithDescriptor:desc
+                                           iosurface:surface
+                                               plane:0];
+      CFRelease(surface);
+    }
+
+    SEL gpu_resource_id_sel = sel_registerName("gpuResourceID");
+    int patched_count = 0;
+    bool already_supported = false;
+
+    if (regular_tex != nil) {
+      PatchMetalTextureHierarchy([regular_tex class], gpu_resource_id_sel, true,
+                                 &patched_count, &already_supported);
+    }
+    if (surface_tex != nil) {
+      PatchMetalTextureHierarchy([surface_tex class], gpu_resource_id_sel, true,
+                                 &patched_count, &already_supported);
+    }
+
+    unsigned int class_count = 0;
+    Class* classes = objc_copyClassList(&class_count);
+    if (classes != nullptr) {
+      Protocol* texture_proto = @protocol(MTLTexture);
+      for (unsigned int i = 0; i < class_count; ++i) {
+        Class cls = classes[i];
+        if (ClassConformsToProtocolRecursive(cls, texture_proto)) {
+          PatchMetalTextureHierarchy(cls, gpu_resource_id_sel, false,
+                                     &patched_count, &already_supported);
+        }
+      }
+      free(classes);
+    }
+
+    const bool ok =
+        (surface_tex != nil
+             ? [surface_tex respondsToSelector:gpu_resource_id_sel]
+             : (regular_tex != nil
+                    ? [regular_tex respondsToSelector:gpu_resource_id_sel]
+                    : (patched_count > 0 || already_supported)));
+    LOG_INFO(
+        "macOS < 13 Metal gpuResourceID compatibility shim: ok={}, patched={}, "
+        "already_supported={}",
+        ok, patched_count, already_supported);
+    return ok;
+  }
+}
 
 MacMetalVideoRenderer::MacMetalVideoRenderer()
     : impl_(std::make_unique<Impl>()) {}

@@ -13,6 +13,14 @@
 
 namespace crossdesk {
 
+// On macOS 11-12, Slint's Skia Metal surface calls -[MTLTexture gpuResourceID]
+// (introduced in macOS 13) solely as a swapchain drawable identity key for
+// partial-redraw buffer age tracking. Install a lightweight ObjC runtime shim
+// backed by IOSurfaceGetID so Slint's Metal renderer and MacMetalVideoRenderer
+// run with full GPU acceleration on macOS 11-12. Returns true when Metal
+// rendering is safe to use (always true on macOS 13+).
+bool EnsureMacOsMetalTextureCompat();
+
 // macOS video compositor used by CrossDesk only. VideoToolbox CVPixelBuffers
 // are sampled directly through CVMetalTextureCache; packed CPU NV12 remains a
 // fallback for software decoding and cached snapshots. AppKit attachment and
