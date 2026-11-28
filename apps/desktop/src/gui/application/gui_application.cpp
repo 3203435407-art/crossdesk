@@ -77,6 +77,8 @@
 #include "platform/windows/service/interactive_desktop.h"
 #include "platform/windows/service/unattended_config.h"
 #elif defined(__APPLE__)
+#include <sys/sysctl.h>
+
 #include "platform/macos/gui/tray/mac_tray.h"
 #include "platform/macos/gui/video_frame_scheduler.h"
 #include "platform/window_drag.h"
@@ -1507,10 +1509,32 @@ void GuiApplication::InitializeUi() {
   const char* requested_slint_backend = std::getenv("SLINT_BACKEND");
   if (requested_slint_backend == nullptr ||
       requested_slint_backend[0] == '\0') {
-    if (setenv("SLINT_BACKEND", "winit-skia", 1) == 0) {
-      LOG_INFO("Using Slint winit-skia renderer with the macOS Metal backend");
+    // Slint's Skia Metal backend calls -[MTLTexture gpuResourceID], which
+    // requires macOS 13 (Ventura) or newer (Slint issue #8493). Fall back to
+    // Skia's software renderer on macOS 11-12.
+    int macos_major = 0;
+    char os_version[64] = {};
+    size_t os_version_size = sizeof(os_version);
+    if (sysctlbyname("kern.osproductversion", os_version, &os_version_size,
+                     nullptr, 0) == 0 &&
+        os_version_size > 0) {
+      os_version[sizeof(os_version) - 1] = '\0';
+      macos_major = std::atoi(os_version);
+    }
+    const bool use_software_backend = (macos_major > 0 && macos_major < 13);
+    const char* default_backend =
+        use_software_backend ? "winit-skia-software" : "winit-skia";
+    if (setenv("SLINT_BACKEND", default_backend, 1) == 0) {
+      if (use_software_backend) {
+        LOG_INFO(
+            "macOS {} detected (< 13); using Slint {} renderer to avoid "
+            "unsupported Metal gpuResourceID selector",
+            macos_major, default_backend);
+      } else {
+        LOG_INFO("Using Slint winit-skia renderer with the macOS Metal backend");
+      }
     } else {
-      LOG_WARN("Unable to select the Slint Metal backend through SLINT_BACKEND");
+      LOG_WARN("Unable to select the Slint backend through SLINT_BACKEND");
     }
   } else {
     LOG_INFO("Using requested Slint backend: {}", requested_slint_backend);
