@@ -89,10 +89,15 @@ package("slint")
             envs.CARGO_ENCODED_RUSTFLAGS = (rustflags ~= "" and rustflags .. "\31" or "") ..
                 "-Ctarget-feature=+crt-static"
         elseif package:is_plat("macosx") then
+            -- Ensure both CMake and Cargo/Rust target the configured minimum macOS version.
+            local config = import("core.project.config")
+            local minver = config.get("target_minver") or os.getenv("MACOSX_DEPLOYMENT_TARGET") or "11.0"
+            table.insert(configs, "-DCMAKE_OSX_DEPLOYMENT_TARGET=" .. minver)
             -- Rust 1.92's implicit debuginfo stripping can misalign Mach-O
             -- LINKEDIT string pools, which macOS 27 rejects (rust-lang/rust#157750).
             -- Set both profiles explicitly, including their build dependencies.
             envs = cmake.buildenvs(package)
+            envs.MACOSX_DEPLOYMENT_TARGET = minver
             envs.CARGO_PROFILE_RELEASE_STRIP = "none"
             envs.CARGO_PROFILE_DEV_STRIP = "none"
         end
