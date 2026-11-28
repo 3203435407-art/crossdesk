@@ -242,21 +242,27 @@ void PeerEventHandler::OnReceiveVideoBuffer(
         std::memcpy(props->back_frame_->data(), video_frame->data, frame_size);
       }
 
-      const bool size_changed = (props->video_width_ != video_frame->width) ||
-                                (props->video_height_ != video_frame->height);
+      const int frame_width =
+          native_frame ? static_cast<int>(native_frame->width)
+                       : video_frame->width;
+      const int frame_height =
+          native_frame ? static_cast<int>(native_frame->height)
+                       : video_frame->height;
+      const bool size_changed = (props->video_width_ != frame_width) ||
+                                (props->video_height_ != frame_height);
       if (size_changed) {
         props->render_rect_dirty_ = true;
       }
 
-      props->video_width_ = video_frame->width;
-      props->video_height_ = video_frame->height;
+      props->video_width_ = frame_width;
+      props->video_height_ = frame_height;
       props->video_size_ = frame_size;
 
       props->front_frame_.swap(props->back_frame_);
       props->video_frame_timing_ = timing;
       props->thumbnail_frame_ = props->front_frame_;
-      props->thumbnail_width_ = video_frame->width;
-      props->thumbnail_height_ = video_frame->height;
+      props->thumbnail_width_ = frame_width;
+      props->thumbnail_height_ = frame_height;
       if (background_snapshot_only) {
         props->background_snapshot_time_ = now;
       }
