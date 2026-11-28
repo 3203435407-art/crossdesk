@@ -18,6 +18,9 @@ package("slint")
         -- AccessKit/accesskit#835 preserves AppKit's KVO subclass when an
         -- observed Slint window closes. Keep the fixed runtime in its own cache.
         add_configs("accesskit_macos_kvo", {description = "Preserve AppKit observers on window teardown", default = true, type = "boolean", readonly = true})
+        -- macOS 11 can raise SIGBUS (FS pagein error 0x22) when fontique
+        -- memory-maps certain system font collections via memmap2.
+        add_configs("fontique_no_mmap", {description = "Read macOS font files via std::fs::read instead of mmap", default = true, type = "boolean", readonly = true})
         add_patches("1.17.1", path.join(os.scriptdir(), "patches/1.17.1-macos-accesskit-kvo.patch"),
             "ed51c3125bad6a69fe5dcf212c5c8a0c360ab97c6e1095afe7e10bd5ec3b1b96")
     end
@@ -89,6 +92,30 @@ package("slint")
             envs.CARGO_ENCODED_RUSTFLAGS = (rustflags ~= "" and rustflags .. "\31" or "") ..
                 "-Ctarget-feature=+crt-static"
         elseif package:is_plat("macosx") then
+            -- Patch fontique 0.10.0 to read fonts via std::fs::read instead of
+            -- memmap2::Mmap::map, preventing SIGBUS (FS pagein error 0x22) on
+            -- macOS 11 when scanning system font collections.
+            os.mkdir("vendor-fontique")
+            os.vrunv("curl", {"-fsSL", "https://static.crates.io/crates/fontique/fontique-0.10.0.crate", "-o", "vendor-fontique.crate"})
+            os.vrunv("tar", {"-xzf", "vendor-fontique.crate", "-C", "vendor-fontique"})
+            local fontique_dir = "vendor-fontique/fontique-0.10.0"
+            io.replace(path.join(fontique_dir, "Cargo.toml"), '"dep:memmap2",\n', "", {plain = true})
+            io.replace(path.join(fontique_dir, "src/font.rs"),
+                "let file = std::fs::File::open(&**path).ok()?;\n                let mapped = unsafe { memmap2::Mmap::map(&file).ok()? };",
+                "let mapped = std::fs::read(&**path).ok()?;", {plain = true})
+            io.replace(path.join(fontique_dir, "src/scan.rs"),
+                "let file = std::fs::File::open(path).ok()?;\n        let mapped = unsafe { memmap2::Mmap::map(&file) }.ok()?;",
+                "let mapped = std::fs::read(path).ok()?;", {plain = true})
+            io.replace(path.join(fontique_dir, "src/source_cache.rs"),
+                "let file = std::fs::File::open(path).ok()?;\n    let mapped = unsafe { memmap2::Mmap::map(&file).ok()? };",
+                "let mapped = std::fs::read(path).ok()?;", {plain = true})
+            for _, rel in ipairs({"src/font.rs", "src/scan.rs", "src/source_cache.rs"}) do
+                local body = io.readfile(path.join(fontique_dir, rel))
+                assert(body and not body:find("memmap2", 1, true), "Failed to patch memmap2 out of " .. rel)
+            end
+            local cargo_toml = assert(io.readfile("Cargo.toml"), "Failed to read Slint Cargo.toml")
+            io.writefile("Cargo.toml", cargo_toml .. '\n[patch.crates-io]\nfontique = { path = "vendor-fontique/fontique-0.10.0" }\n')
+
             -- Ensure both CMake and Cargo/Rust target the configured minimum macOS version.
             local config = import("core.project.config")
             local minver = config.get("target_minver") or os.getenv("MACOSX_DEPLOYMENT_TARGET") or "11.0"
