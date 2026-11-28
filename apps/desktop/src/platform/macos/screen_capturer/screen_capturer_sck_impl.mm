@@ -9,6 +9,7 @@
  */
 
 #include "screen_capturer_sck.h"
+#include "screen_capturer_cg_impl.h"
 #include "../virtual_display/headless_display.h"
 
 #include <AppKit/AppKit.h>
@@ -41,6 +42,7 @@ static constexpr auto kCaptureStartTimeout = std::chrono::seconds(5);
 
 enum class CaptureInterruption { failure, display_loss, user_stop };
 
+API_AVAILABLE(macos(14.0))
 static CaptureInterruption ClassifyCaptureError(NSError* error) {
   if ([error.domain isEqualToString:SCStreamErrorDomain]) {
     if (error.code == SCStreamErrorUserStopped) return CaptureInterruption::user_stop;
@@ -59,74 +61,6 @@ static std::string NSErrorToString(NSError *error) {
   const char *domain = [error.domain UTF8String];
   return std::string(domain ? domain : "NSError") + ":" +
       std::to_string(error.code) + " " + (description ? description : "");
-}
-
-static void RetainCapturedPixelBuffer(void *owner) {
-  if (owner) {
-    CVPixelBufferRetain(static_cast<CVPixelBufferRef>(owner));
-  }
-}
-
-static void ReleaseCapturedPixelBuffer(void *owner) {
-  if (owner) {
-    CVPixelBufferRelease(static_cast<CVPixelBufferRef>(owner));
-  }
-}
-
-static int CopyCapturedPixelBufferToNv12(void *owner, uint8_t *destination,
-                                         size_t destination_size) {
-  auto pixel_buffer = static_cast<CVPixelBufferRef>(owner);
-  if (!pixel_buffer || !destination ||
-      !CVPixelBufferIsPlanar(pixel_buffer) ||
-      CVPixelBufferGetPlaneCount(pixel_buffer) < 2) {
-    return -1;
-  }
-  const OSType pixel_format = CVPixelBufferGetPixelFormatType(pixel_buffer);
-  if (pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
-      pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
-    return -1;
-  }
-
-  const size_t width = CVPixelBufferGetWidth(pixel_buffer);
-  const size_t height = CVPixelBufferGetHeight(pixel_buffer);
-  const size_t required_size = width * height * 3U / 2U;
-  if (destination_size < required_size ||
-      CVPixelBufferLockBaseAddress(pixel_buffer,
-                                   kCVPixelBufferLock_ReadOnly) !=
-          kCVReturnSuccess) {
-    return -1;
-  }
-
-  const auto *y_plane = static_cast<const uint8_t *>(
-      CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 0));
-  const auto *uv_plane = static_cast<const uint8_t *>(
-      CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 1));
-  const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 0);
-  const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 1);
-  int result = 0;
-  if (!y_plane || !uv_plane || y_stride < width || uv_stride < width) {
-    result = -1;
-  } else {
-    for (size_t row = 0; row < height; ++row) {
-      std::memcpy(destination + row * width, y_plane + row * y_stride, width);
-    }
-    uint8_t *uv_destination = destination + width * height;
-    for (size_t row = 0; row < height / 2U; ++row) {
-      std::memcpy(uv_destination + row * width,
-                  uv_plane + row * uv_stride, width);
-    }
-  }
-  CVPixelBufferUnlockBaseAddress(pixel_buffer, kCVPixelBufferLock_ReadOnly);
-  if (result == 0) {
-    CFTypeRef matrix = CVBufferCopyAttachment(
-        pixel_buffer, kCVImageBufferYCbCrMatrixKey, nullptr);
-    const minirtc::SdrColor color{
-        pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-        matrix && CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)};
-    if (matrix) CFRelease(matrix);
-    color.Normalize(destination, width, height);
-  }
-  return result;
 }
 
 // The ScreenCaptureKit API was available in macOS 12.3, but full-screen capture
@@ -271,120 +205,12 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public ScreenCapturer {
   std::string current_stream_id_;
 };
 
-static std::string NSStringToUtf8(NSString *value) {
-  if (!value || value.length == 0) return "";
-  const char *utf8 = value.UTF8String;
-  return utf8 ? utf8 : "";
-}
-
-static std::string GetAppKitDisplayName(CGDirectDisplayID display_id) {
-  if (@available(macOS 10.15, *)) {
-    @autoreleasepool {
-      for (NSScreen *screen in NSScreen.screens) {
-        NSNumber *screen_number = screen.deviceDescription[@"NSScreenNumber"];
-        if (screen_number && screen_number.unsignedIntValue == display_id) {
-          return NSStringToUtf8(screen.localizedName);
-        }
-      }
-    }
-  }
-  return "";
-}
-
-std::string GetDisplayName(CGDirectDisplayID display_id) {
-  // WindowServer can publish the new ID before NSScreen updates its names.
-  if (const char* name = MacHeadlessDisplay::NameFor(display_id)) return name;
-
-  // IODisplayConnect is no longer exposed for some external displays on
-  // modern Apple Silicon Macs. NSScreen is the system-owned source for the
-  // user-visible name and maps directly to CGDirectDisplayID.
-  std::string appkit_name = GetAppKitDisplayName(display_id);
-  if (!appkit_name.empty()) return appkit_name;
-
-  // Keep the IOKit path for older macOS versions and display drivers.
-  io_iterator_t iter;
-  io_service_t serv = 0, matched_serv = 0;
-
-  CFMutableDictionaryRef matching = IOServiceMatching("IODisplayConnect");
-  if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) != KERN_SUCCESS) {
-    return "";
-  }
-
-  while ((serv = IOIteratorNext(iter)) != 0) {
-    CFDictionaryRef info = IODisplayCreateInfoDictionary(serv, kIODisplayOnlyPreferredName);
-    if (info) {
-      CFNumberRef vendorID = (CFNumberRef)CFDictionaryGetValue(info, CFSTR(kDisplayVendorID));
-      CFNumberRef productID = (CFNumberRef)CFDictionaryGetValue(info, CFSTR(kDisplayProductID));
-      uint32_t vID = 0, pID = 0;
-      if (vendorID && productID && CFNumberGetValue(vendorID, kCFNumberIntType, &vID) &&
-          CFNumberGetValue(productID, kCFNumberIntType, &pID) &&
-          vID == CGDisplayVendorNumber(display_id) && pID == CGDisplayModelNumber(display_id)) {
-        matched_serv = serv;
-        CFRelease(info);
-        break;
-      }
-      CFRelease(info);
-    }
-    IOObjectRelease(serv);
-  }
-  IOObjectRelease(iter);
-
-  if (!matched_serv) return "";
-
-  CFDictionaryRef display_info =
-      IODisplayCreateInfoDictionary(matched_serv, kIODisplayOnlyPreferredName);
-  IOObjectRelease(matched_serv);
-  if (!display_info) return "";
-
-  CFDictionaryRef product_name_dict =
-      (CFDictionaryRef)CFDictionaryGetValue(display_info, CFSTR(kDisplayProductName));
-  std::string result;
-  if (product_name_dict) {
-    CFIndex count = CFDictionaryGetCount(product_name_dict);
-    if (count > 0) {
-      std::vector<const void *> keys(count);
-      std::vector<const void *> values(count);
-      CFDictionaryGetKeysAndValues(product_name_dict, keys.data(), values.data());
-      CFStringRef name_ref = (CFStringRef)values[0];
-      if (name_ref) {
-        CFIndex maxSize =
-            CFStringGetMaximumSizeForEncoding(CFStringGetLength(name_ref), kCFStringEncodingUTF8) +
-            1;
-        std::vector<char> buffer(maxSize);
-        if (CFStringGetCString(name_ref, buffer.data(), buffer.size(), kCFStringEncodingUTF8)) {
-          result = buffer.data();
-        }
-      }
-    }
-  }
-  CFRelease(display_info);
-  return result;
-}
-
 ScreenCapturerSckImpl::ScreenCapturerSckImpl() {
   helper_ = [[SckHelper alloc] initWithCapturer:this];
 }
 
 ScreenCapturerSckImpl::~ScreenCapturerSckImpl() {
   Destroy();
-}
-
-static bool GetOnlineCaptureDisplays(std::vector<CGDirectDisplayID>& displays) {
-  uint32_t count = 0;
-  if (CGGetOnlineDisplayList(0, nullptr, &count) != kCGErrorSuccess) return false;
-  displays.resize(count);
-  if (!count) return true;
-  if (CGGetOnlineDisplayList(count, displays.data(), &count) != kCGErrorSuccess) {
-    displays.clear();
-    return false;
-  }
-  displays.resize(count);
-  displays.erase(std::remove_if(displays.begin(), displays.end(),
-                                [](CGDirectDisplayID id) {
-                                  return CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay;
-                                }),
-                 displays.end());
-  return true;
 }
 
 int ScreenCapturerSckImpl::Init(const int fps, cb_desktop_data cb) {
@@ -435,7 +261,7 @@ int ScreenCapturerSckImpl::Init(const int fps, cb_desktop_data cb) {
   if (display_ids.empty()) {
     // Sleeping displays can disappear from ScreenCaptureKit before a peer
     // negotiates its streams. CoreGraphics can still enumerate online outputs.
-    GetOnlineCaptureDisplays(display_ids);
+    MacGetOnlineCaptureDisplays(display_ids);
     LOG_WARN("ScreenCaptureKit display enumeration unavailable; found {} online displays",
              display_ids.size());
   } else {
@@ -468,7 +294,7 @@ void ScreenCapturerSckImpl::SetCaptureDisplays(const std::vector<CGDirectDisplay
     CGRect bounds = CGDisplayBounds(display_id);
     bool is_primary = CGDisplayIsMain(display_id);
 
-    std::string name = GetDisplayName(display_id);
+    std::string name = MacGetDisplayName(display_id);
     if (name.empty()) {
       name = MakeDisplayStreamId(display_info_list_.size());
     }
@@ -501,7 +327,7 @@ bool ScreenCapturerSckImpl::RefreshIdleDisplays(const std::function<bool(size_t)
   // Keep the previous snapshot on enumeration failure or concurrent admission.
   refresh_displays_after_ = now + std::chrono::seconds(1);
   std::vector<CGDirectDisplayID> ids;
-  if (!GetOnlineCaptureDisplays(ids) || !accept(std::max<size_t>(1, ids.size()))) return false;
+  if (!MacGetOnlineCaptureDisplays(ids) || !accept(std::max<size_t>(1, ids.size()))) return false;
   // Keep surviving displays in their previous slots when WindowServer changes
   // enumeration order. Fill a vacated slot with a replacement or a new screen.
   for (size_t slot = 0; slot < ids.size() && slot < display_info_list_.size(); ++slot) {
@@ -732,7 +558,7 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
       info.bottom = static_cast<int>(bounds.origin.y + bounds.size.height);
       info.width = info.right - info.left;
       info.height = info.bottom - info.top;
-      const std::string refreshed_name = GetDisplayName(new_display);
+      const std::string refreshed_name = MacGetDisplayName(new_display);
       if (!refreshed_name.empty()) {
         info.name = refreshed_name;
       }
@@ -1084,9 +910,9 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
   native_frame.height = static_cast<uint32_t>(height);
   native_frame.payload.cv_pixel_buffer = pixelBuffer;
   native_frame.owner = pixelBuffer;
-  native_frame.retain = &RetainCapturedPixelBuffer;
-  native_frame.release = &ReleaseCapturedPixelBuffer;
-  native_frame.copy_to_nv12 = &CopyCapturedPixelBufferToNv12;
+  native_frame.retain = &MacRetainCapturedPixelBuffer;
+  native_frame.release = &MacReleaseCapturedPixelBuffer;
+  native_frame.copy_to_nv12 = &MacCopyCapturedPixelBufferToNv12;
   if (log_native_output) {
     LOG_INFO("macOS ScreenCaptureKit native CVPixelBuffer output enabled");
   }
@@ -1248,5 +1074,9 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
 @end
 
 std::unique_ptr<ScreenCapturer> ScreenCapturerSck::CreateScreenCapturerSck() {
-  return std::make_unique<ScreenCapturerSckImpl>();
+  if (@available(macOS 14.0, *)) {
+    return std::unique_ptr<ScreenCapturer>(new ScreenCapturerSckImpl());
+  }
+  LOG_INFO("macOS < 14.0 detected; using CoreGraphics CGDisplayStream screen capturer");
+  return CreateScreenCapturerCg();
 }
