@@ -974,7 +974,16 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNativeFrame(
   target->y_texture = y_texture;
   target->uv_texture = uv_texture;
   target->native_frame = std::move(retained);
-  CFTypeRef matrix = CVBufferCopyAttachment(pixel_buffer, kCVImageBufferYCbCrMatrixKey, nullptr);
+  CFTypeRef matrix = nullptr;
+  if (@available(macOS 12.0, *)) {
+    matrix = CVBufferCopyAttachment(pixel_buffer, kCVImageBufferYCbCrMatrixKey, nullptr);
+  } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CFTypeRef borrowed = CVBufferGetAttachment(pixel_buffer, kCVImageBufferYCbCrMatrixKey, nullptr);
+#pragma clang diagnostic pop
+    if (borrowed) matrix = CFRetain(borrowed);
+  }
   target->color = {pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
                    matrix && CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)};
   if (matrix) CFRelease(matrix);
