@@ -7,10 +7,13 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
 
+#include <strings.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -585,6 +588,21 @@ struct MacMetalVideoRenderer::Impl {
 
   Impl() {
     @autoreleasepool {
+      // Slint's software renderers (winit-skia-software / winit-software)
+      // present an opaque softbuffer RGB surface on top of the window view.
+      // Placing a CAMetalLayer underlay NSWindowBelow that view leaves the
+      // video completely occluded as solid black. Disable the native Metal
+      // underlay when running a software Slint backend so SlintVideoPresenter
+      // renders decoded frames directly through Slint's Image surface instead.
+      if (const char* slint_backend = std::getenv("SLINT_BACKEND")) {
+        if (strcasestr(slint_backend, "software") != nullptr) {
+          LOG_INFO(
+              "Slint software backend active ({}); disabling Metal video "
+              "underlay and using Slint CPU frame presentation",
+              slint_backend);
+          return;
+        }
+      }
       device = MTLCreateSystemDefaultDevice();
       if (device == nil) {
         LOG_ERROR("Metal video renderer unavailable: no Metal device");
