@@ -108,7 +108,10 @@ function setup_platform_settings()
         add_cxflags("-Wno-unused-variable")
         add_frameworks("Cocoa", "CoreGraphics", "ColorSync", "Metal", "QuartzCore", "IOKit",
             "IOSurface",
-            "ScreenCaptureKit", "AVFoundation", "CoreMedia", "CoreVideo",
+            "AVFoundation", "CoreMedia", "CoreVideo",
             "CoreAudio", "AudioToolbox")
+        -- ScreenCaptureKit was introduced in macOS 12.3; weak-link it so the
+        -- binary launches cleanly on macOS 11.0+ and falls back at runtime.
+        add_ldflags("-weak_framework", "ScreenCaptureKit", {force = true})
     end
 end
